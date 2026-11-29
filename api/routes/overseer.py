@@ -7,8 +7,11 @@ import json
 import os
 from pathlib import Path
 
+from typing import Optional
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 
 from api.services.overseer_service import overseer_service
 
@@ -149,14 +152,31 @@ async def stream_overseer_updates(
     )
 
 
-@router.post("/action")
-async def execute_action(action_request: dict):
-    """Execute operator commands with validation and atomic file mutations."""
-    action = action_request.get("action")
-    spec_id = action_request.get("spec_id")
-    notes = action_request.get("notes", "")
+class OverseerActionRequest(BaseModel):
+    """Operator action request payload (SPEC-HK-011)."""
+    action: Optional[str] = None
+    spec_id: Optional[str] = None
+    notes: Optional[str] = ""
+    target_column: Optional[str] = None
+    feedback: Optional[str] = None
+    expedite: Optional[bool] = False
 
-    valid_actions = ["pause_runner", "resume_runner", "expedite_spec", "archive_spec", "step_phase"]
+
+@router.post("/action")
+async def execute_action(action_request: OverseerActionRequest):
+    """Execute operator commands with validation and atomic file mutations."""
+    action = action_request.action
+    spec_id = action_request.spec_id
+
+    valid_actions = [
+        "pause_runner",
+        "resume_runner",
+        "expedite_spec",
+        "archive_spec",
+        "step_phase",
+        "move_spec",
+        "requeue_with_feedback",
+    ]
 
     if not action:
         raise HTTPException(status_code=400, detail="Action is required")
@@ -165,7 +185,7 @@ async def execute_action(action_request: dict):
         raise HTTPException(status_code=400, detail=f"Invalid action. Must be one of: {valid_actions}")
 
     # Validate spec_id for actions that require it
-    if action in ["expedite_spec", "archive_spec"]:
+    if action in ["expedite_spec", "archive_spec", "move_spec", "requeue_with_feedback"]:
         if not spec_id:
             raise HTTPException(status_code=400, detail="spec_id is required for this action")
 
@@ -180,6 +200,16 @@ async def execute_action(action_request: dict):
             result = overseer_service.archive_spec(spec_id)
         elif action == "step_phase":
             result = overseer_service.step_phase()
+        elif action == "move_spec":
+            if not action_request.target_column:
+                raise HTTPException(status_code=400, detail="target_column is required for move_spec")
+            result = overseer_service.move_spec(spec_id, action_request.target_column)
+        elif action == "requeue_with_feedback":
+            result = overseer_service.requeue_with_feedback(
+                spec_id,
+                feedback=action_request.feedback or "",
+                expedite=bool(action_request.expedite),
+            )
 
         return result
     except HTTPException:

@@ -25,6 +25,14 @@ CR_GOVERNOR_LOG_PATH = Path(os.environ.get("HERMES_HOME", "~/.hermes")).expandus
 RUNNER_PAUSED_PATH = HERMES_DIR / "runner_paused"
 GOVERNOR_PAUSED_PATH = HERMES_DIR / "governor_paused"
 
+# Canonical Kanban column headers (SPEC-HK-011)
+COLUMN_MAP = {
+    "backlog": "📥 Backlog",
+    "queued": "⏳ Queued",
+    "expedited": "🚨 Expedited",
+    "paused": "⏸️ Paused",
+}
+
 
 class OverseerService:
     """Overseer state parser service with non-blocking file operations."""
@@ -556,9 +564,73 @@ class OverseerService:
             availability["urls"].append({"label": "Local Dev Server", "url": "http://localhost:8020"})
             availability["test_instructions"] = "Open https://karmes.jagosan.com and navigate to the Overseer tab. Test suite: pytest tests/test_overseer.py"
         elif "playground" in (workspace or "") or "PLAY" in spec_id:
-            availability["urls"].append({"label": "Lunar Frontier Web Client", "url": "http://localhost:5173"})
-            availability["urls"].append({"label": "Tailscale Frontier", "url": "https://playground.jagosan.com"})
-            availability["test_instructions"] = "cd /home/jagosan/repos/playground && npm run dev. NullEngine tests: npm test"
+            # SPEC-HK-011: Spec-aware availability resolution for the playground monorepo.
+            lower_content = (spec_content or "").lower()
+            lower_card = card_line.lower()
+
+            is_mandalorian = (
+                "mandalorian" in lower_content
+                or "mandalorian" in lower_card
+                or "games/mandalorian" in (workspace or "")
+            )
+            is_lunar = (
+                "lunar-frontier" in lower_content
+                or "lunar" in lower_card
+                or "games/lunar-frontier" in (workspace or "")
+            )
+
+            # SPEC-PLAY-040..043 -> mandalorian; SPEC-PLAY-025..039 -> lunar-frontier
+            m_play = re.search(r"SPEC-PLAY-(\d+)", spec_id.upper())
+            if m_play:
+                play_num = int(m_play.group(1))
+                if 40 <= play_num <= 43:
+                    is_mandalorian = True
+                elif 25 <= play_num <= 39:
+                    is_lunar = True
+
+            mandalorian_main_ts = Path(
+                "/home/jagosan/repos/playground/games/mandalorian/src/client/main.ts"
+            )
+
+            if is_mandalorian:
+                if mandalorian_main_ts.exists():
+                    availability["urls"].append({
+                        "label": "Mandalorian / Frontier Client",
+                        "url": "http://localhost:5175",
+                    })
+                    availability["test_instructions"] = (
+                        "cd /home/jagosan/repos/playground/games/mandalorian "
+                        "&& npm test && npm run smoke && npm run client"
+                    )
+                else:
+                    availability["note"] = (
+                        "Smoke-test only (browser client pending SPEC-PLAY-041)"
+                    )
+                    availability["test_instructions"] = (
+                        "cd /home/jagosan/repos/playground/games/mandalorian "
+                        "&& npm test && npm run smoke"
+                    )
+            elif is_lunar:
+                availability["urls"].append({
+                    "label": "Lunar Frontier Web Client",
+                    "url": "http://localhost:5174",
+                })
+                availability["urls"].append({
+                    "label": "Tailscale Frontier",
+                    "url": "https://playground.jagosan.com",
+                })
+                availability["test_instructions"] = (
+                    "cd /home/jagosan/repos/playground/games/lunar-frontier && npm run client"
+                )
+            else:
+                # Root Playground Lobby
+                availability["urls"].append({
+                    "label": "Playground 3D Lobby",
+                    "url": "http://localhost:5173",
+                })
+                availability["test_instructions"] = (
+                    "cd /home/jagosan/repos/playground && npm run dev"
+                )
         elif "sunlit" in (workspace or "") or "SUN" in spec_id:
             availability["urls"].append({"label": "Home Assistant Dashboard", "url": "http://localhost:8123"})
             availability["test_instructions"] = "Inspect Frigate camera streams and MQTT events via mosquitto_sub -t 'sunlit/#'"
@@ -746,6 +818,7 @@ class OverseerService:
         dest_column_name: str,
         mark_checked: bool = False,
         set_p0: bool = False,
+        clear_p0: bool = False,
     ) -> bool:
         """Atomically move a spec card to a destination column across markdown section headers."""
         if not board_path.exists():
@@ -819,6 +892,8 @@ class OverseerService:
                     card_line = re.sub(r"#p[12]\b", "#p0", card_line, count=1)
                 else:
                     card_line = f"{card_line.rstrip()} #p0"
+        elif clear_p0:
+            card_line = re.sub(r"\s*#p\d+\b", "", card_line).rstrip()
 
         # Resolve destination column
         target_col = None
@@ -907,6 +982,212 @@ class OverseerService:
             raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to archive spec: {str(e)}")
+
+    # ------------------------------------------------------------------
+    # SPEC-HK-011: Drag-and-Drop Column Move & Review Feedback Re-Queue
+    # ------------------------------------------------------------------
+
+    def _resolve_spec_file(self, spec_id: str) -> Optional[Path]:
+        """Resolve the on-disk markdown file for a spec ID (best-effort)."""
+        kanban = self.parse_kanban_spec_queue()
+        target_card = None
+        for card in kanban.get("cards", []):
+            if card.get("spec_id", "").upper() == spec_id.upper():
+                target_card = card
+                break
+
+        raw_ws = (target_card or {}).get("workspace", "") or ""
+        workspace = raw_ws.replace("`", "").replace('"', "").strip()
+        card_line = str((target_card or {}).get("raw_line", ""))
+
+        candidate_paths: List[Path] = []
+        if target_card and target_card.get("spec_path"):
+            sp = target_card["spec_path"].replace("`", "").replace('"', "").strip()
+            if workspace:
+                candidate_paths.append(Path(workspace) / sp)
+            candidate_paths.append(HERMES_DIR.parent / "obsidian/vault" / sp)
+            candidate_paths.append(HERMES_DIR.parent / "obsidian/vault/homelab" / sp)
+            candidate_paths.append(Path("/home/jagosan/repos/HermesKarma") / sp)
+
+        if workspace and Path(workspace).exists():
+            ws_specs = Path(workspace) / "specs"
+            if ws_specs.exists():
+                for sf in ws_specs.glob("*.md"):
+                    candidate_paths.append(sf)
+
+        vault_dir = HERMES_DIR.parent / "obsidian/vault"
+        if (vault_dir / "homelab/specs").exists():
+            for sf in (vault_dir / "homelab/specs").glob("*.md"):
+                candidate_paths.append(sf)
+
+        m_num = re.search(r"(\d+)", spec_id)
+        num_str = m_num.group(1) if m_num else ""
+
+        for cp in candidate_paths:
+            if not cp.exists() or not cp.is_file():
+                continue
+            c_stem = cp.stem.lower()
+            if spec_id.lower() in c_stem or (num_str and f"{int(num_str):02d}-" in c_stem):
+                return cp
+        return None
+
+    def _append_tag_to_card(self, board_path: Path, spec_id: str, tag: str) -> bool:
+        """Append a hashtag to the card line for the given spec (if not already present)."""
+        try:
+            content = board_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        lines = content.split("\n")
+        changed = False
+        for i, line in enumerate(lines):
+            if spec_id.upper() in line.upper():
+                if tag not in line:
+                    lines[i] = f"{line.rstrip()} {tag}"
+                    changed = True
+        if changed:
+            return self._write_file_atomic(board_path, "\n".join(lines))
+        return False
+
+    def _upsert_feedback_section(self, spec_path: Path, timestamp: str, feedback: str) -> bool:
+        """Append a timestamped Operator Review Feedback entry to the spec file."""
+        try:
+            content = spec_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        marker = "## Operator Review Feedback"
+        entry = f"\n**{timestamp}**\n- {feedback.strip()}\n"
+        if marker in content:
+            idx = content.index(marker)
+            after = content[idx + len(marker):]
+            next_sec = re.search(r"\n## ", after)
+            insert_at = idx + len(marker) + (next_sec.start() if next_sec else len(after))
+            new_content = content[:insert_at] + entry + content[insert_at:]
+        else:
+            new_content = content.rstrip() + "\n\n" + marker + entry
+        return self._write_file_atomic(spec_path, new_content)
+
+    @staticmethod
+    def _find_git_root(path: Path) -> Optional[Path]:
+        """Walk up to find the nearest git working tree root for a path."""
+        cur = path if path.is_dir() else path.parent
+        for _ in range(12):
+            if (cur / ".git").exists():
+                return cur
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        return None
+
+    def _commit_spec_file(self, spec_path: Path, message: str) -> bool:
+        """Commit a single spec markdown file in its own git repo (best-effort)."""
+        git_dir = self._find_git_root(spec_path)
+        if not git_dir:
+            return False
+        try:
+            subprocess.run(
+                ["git", "-C", str(git_dir), "add", str(spec_path)],
+                capture_output=True, text=True, timeout=30,
+            )
+            result = subprocess.run(
+                ["git", "-C", str(git_dir), "commit", "-m", message],
+                capture_output=True, text=True, timeout=30,
+            )
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    def move_spec(self, spec_id: str, target_column: str) -> Dict[str, Any]:
+        """Move a spec card across Backlog/Queued/Expedited/Paused columns (SPEC-HK-011).
+
+        Sets `#p0` when moving into Expedited and strips it when demoting out.
+        """
+        try:
+            if target_column not in COLUMN_MAP:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid target column. Must be one of: {list(COLUMN_MAP)}",
+                )
+
+            board_path = self._get_kanban_path()
+            if not board_path.exists():
+                raise HTTPException(status_code=500, detail="Kanban-Spec-Queue.md not found")
+
+            dest = COLUMN_MAP[target_column]
+            set_p0 = target_column == "expedited"
+
+            # Determine current column so we can strip #p0 when demoting out of Expedited
+            kanban = self.parse_kanban_spec_queue()
+            current_col = None
+            for card in kanban.get("cards", []):
+                if card.get("spec_id", "").upper() == spec_id.upper():
+                    current_col = card.get("column")
+                    break
+            clear_p0 = (not set_p0) and current_col == "expedited"
+
+            if not self._move_card_in_board(
+                board_path, spec_id, dest,
+                mark_checked=False, set_p0=set_p0, clear_p0=clear_p0,
+            ):
+                raise HTTPException(status_code=404, detail=f"Spec {spec_id} not found in spec queue board")
+
+            if not self._commit_vault_changes(f"chore(spec-queue): move {spec_id} to {target_column}"):
+                pass
+
+            return {
+                "success": True,
+                "action": "move_spec",
+                "message": f"Spec {spec_id} moved to {dest}",
+                "spec_id": spec_id,
+                "target_column": target_column,
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to move spec: {str(e)}")
+
+    def requeue_with_feedback(self, spec_id: str, feedback: str, expedite: bool = False) -> Dict[str, Any]:
+        """Append operator review feedback and send the spec back to Queued/Expedited (SPEC-HK-011)."""
+        try:
+            if not feedback or not feedback.strip():
+                raise HTTPException(status_code=400, detail="Feedback text is required")
+
+            spec_path = self._resolve_spec_file(spec_id)
+            if not spec_path:
+                raise HTTPException(status_code=404, detail=f"Spec {spec_id} markdown file not found on disk")
+
+            timestamp = datetime.now(timezone.utc).isoformat()
+            if not self._upsert_feedback_section(spec_path, timestamp, feedback):
+                raise HTTPException(status_code=500, detail=f"Failed to write feedback to {spec_path}")
+
+            board_path = self._get_kanban_path()
+            if not board_path.exists():
+                raise HTTPException(status_code=500, detail="Kanban-Spec-Queue.md not found")
+
+            dest = "🚨 Expedited" if expedite else "⏳ Queued"
+            if not self._move_card_in_board(
+                board_path, spec_id, dest,
+                mark_checked=False, set_p0=expedite,
+            ):
+                raise HTTPException(status_code=404, detail=f"Spec {spec_id} not found in spec queue board")
+
+            # Uncheck [x] -> [ ] and tag feedback-pending
+            self._append_tag_to_card(board_path, spec_id, "#feedback-pending")
+
+            self._commit_vault_changes(f"chore(spec-queue): requeue {spec_id} with feedback")
+            self._commit_spec_file(spec_path, f"docs(spec): operator review feedback for {spec_id}")
+
+            return {
+                "success": True,
+                "action": "requeue_with_feedback",
+                "message": f"Spec {spec_id} sent back to {'Expedited' if expedite else 'Queued'} with feedback",
+                "spec_id": spec_id,
+                "expedited": expedite,
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to requeue spec: {str(e)}")
 
     def step_phase(self) -> Dict[str, Any]:
         """Execute one non-blocking step of the runner."""

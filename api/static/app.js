@@ -3388,7 +3388,7 @@ function renderOverseerOverview(data) {
       return;
     }
     container.innerHTML = list.map(c => `
-      <div class="rounded-lg border border-slate-800 bg-dark-950 p-2.5 space-y-1.5 hover:border-brand-500/40 transition cursor-pointer group" onclick="openOverseerDetail('${escapeHtml(c.spec_id)}')">
+      <div class="rounded-lg border border-slate-800 bg-dark-950 p-2.5 space-y-1.5 hover:border-brand-500/40 transition cursor-pointer group" draggable="true" ondragstart="dragOverseerCard(event, '${escapeHtml(c.spec_id)}')" onclick="openOverseerDetail('${escapeHtml(c.spec_id)}')">
         <div class="flex items-center justify-between">
           <span class="text-[11px] font-mono font-bold text-brand-300 group-hover:text-brand-200 transition">${escapeHtml(c.spec_id)}</span>
           ${c.priority !== null && c.priority !== undefined ? `<span class="text-[10px] font-mono text-amber-400">#p${c.priority}</span>` : ''}
@@ -3397,6 +3397,7 @@ function renderOverseerOverview(data) {
         <div class="flex items-center justify-between pt-1 text-[10px] text-slate-500 font-mono">
           <span>${c.engine ? `@${escapeHtml(c.engine)}` : ''}</span>
           <div class="flex items-center gap-1">
+            ${colKey === 'backlog' ? `<button onclick="event.stopPropagation(); overseerAction('move_spec', '${escapeHtml(c.spec_id)}', { target_column: 'queued' })" class="px-2 py-1 rounded bg-sky-950/60 hover:bg-sky-900/60 text-sky-300 border border-sky-500/30 text-[10px]">Queue</button>` : ''}
             ${colKey === 'queued' || colKey === 'backlog' ? `<button onclick="event.stopPropagation(); overseerAction('expedite_spec', '${escapeHtml(c.spec_id)}')" class="px-2 py-1 rounded bg-amber-950/60 hover:bg-amber-900/60 text-amber-300 border border-amber-500/30 text-[10px]">Expedite</button>` : ''}
             ${colKey === 'review' ? `
               <button onclick="event.stopPropagation(); openOverseerDetail('${escapeHtml(c.spec_id)}')" class="px-2 py-1 rounded bg-purple-950/60 hover:bg-purple-900/60 text-purple-300 border border-purple-500/30 text-[10px]">Review</button>
@@ -3573,10 +3574,11 @@ async function overseerApproveCurrentSpec() {
   closeOverseerDetail();
 }
 
-async function overseerAction(action, specId) {
+async function overseerAction(action, specId, extra = {}) {
   try {
     const body = { action };
     if (specId) body.spec_id = specId;
+    Object.assign(body, extra || {});
     const res = await fetch('/api/overseer/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3611,6 +3613,54 @@ function showOverseerToast(msg, isError = false) {
   }, 4000);
 }
 
+// ----------------------------------------------------
+// SPEC-HK-011: Drag-and-Drop column moves & review feedback
+// ----------------------------------------------------
+let dragOverseerSpecId = null;
+
+function dragOverseerCard(ev, specId) {
+  dragOverseerSpecId = specId;
+  ev.dataTransfer.setData('text/plain', specId);
+  ev.currentTarget.classList.add('opacity-40');
+}
+
+function overseerDragOver(ev) {
+  ev.preventDefault();
+  ev.currentTarget.classList.remove('ring-0');
+  ev.currentTarget.classList.add('ring-2', 'ring-brand-500/60');
+}
+
+function overseerDragLeave(ev) {
+  ev.currentTarget.classList.remove('ring-2', 'ring-brand-500/60');
+}
+
+async function overseerDrop(ev, targetColumn) {
+  ev.preventDefault();
+  ev.currentTarget.classList.remove('ring-2', 'ring-brand-500/60');
+  const specId = dragOverseerSpecId || ev.dataTransfer.getData('text/plain');
+  dragOverseerSpecId = null;
+  if (specId && targetColumn) {
+    await overseerAction('move_spec', specId, { target_column: targetColumn });
+  }
+}
+
+async function sendSpecBackToQueue() {
+  const specId = currentOverseerDetailSpecId;
+  if (!specId) return;
+  const feedbackEl = document.getElementById('overseerFeedbackInput');
+  const expediteEl = document.getElementById('overseerFeedbackExpedite');
+  const feedback = (feedbackEl ? feedbackEl.value : '').trim();
+  if (!feedback) {
+    showOverseerToast('Please enter feedback before sending back to queue', true);
+    return;
+  }
+  await overseerAction('requeue_with_feedback', specId, {
+    feedback,
+    expedite: expediteEl ? expediteEl.checked : false
+  });
+  closeOverseerDetail();
+}
+
 function overseerPauseRunner() {
   return overseerAction('pause_runner');
 }
@@ -3629,6 +3679,11 @@ window.overseerResumeRunner = overseerResumeRunner;
 window.openOverseerDetail = openOverseerDetail;
 window.closeOverseerDetail = closeOverseerDetail;
 window.overseerApproveCurrentSpec = overseerApproveCurrentSpec;
+window.dragOverseerCard = dragOverseerCard;
+window.overseerDragOver = overseerDragOver;
+window.overseerDragLeave = overseerDragLeave;
+window.overseerDrop = overseerDrop;
+window.sendSpecBackToQueue = sendSpecBackToQueue;
 window.visSetCameraPreset = visSetCameraPreset;
 window.visResetCamera = visResetCamera;
 window.visToggleAutoRotate = visToggleAutoRotate;

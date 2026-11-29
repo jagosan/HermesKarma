@@ -661,5 +661,210 @@ class TestOverseerIntegration(unittest.TestCase):
         self.assertEqual(len(goals1), len(goals2))
 
 
+class TestSpecHk011KanbanMove(unittest.TestCase):
+    """SPEC-HK-011: Drag-and-drop column moves via move_spec."""
+
+    def setUp(self):
+        self._old_board = os.environ.get("HERMES_BOARD")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.board_path = Path(self._tmpdir.name) / "Kanban-Spec-Queue.md"
+        self.patch_commit = patch.object(overseer_service, "_commit_vault_changes", return_value=True)
+        self.patch_commit.start()
+
+    def tearDown(self):
+        self.patch_commit.stop()
+        if self._old_board:
+            os.environ["HERMES_BOARD"] = self._old_board
+        else:
+            os.environ.pop("HERMES_BOARD", None)
+        self._tmpdir.cleanup()
+
+    def _write_board(self, content: str):
+        self.board_path.write_text(content, encoding="utf-8")
+        os.environ["HERMES_BOARD"] = str(self.board_path)
+
+    def test_move_backlog_to_queued(self):
+        self._write_board(
+            "## 📥 Backlog\n"
+            "- [ ] **[SPEC-MOVE-001]** Move spec | Workspace: /tmp/x\n"
+            "\n## ⏳ Queued\n"
+        )
+        result = overseer_service.move_spec("SPEC-MOVE-001", "queued")
+        self.assertTrue(result["success"])
+        content = self.board_path.read_text()
+        queued_idx = content.index("## ⏳ Queued")
+        backlog_idx = content.index("## 📥 Backlog")
+        card_idx = content.index("SPEC-MOVE-001")
+        self.assertGreater(card_idx, queued_idx)
+        self.assertLess(backlog_idx, queued_idx)
+
+    def test_move_to_expedited_sets_p0(self):
+        self._write_board(
+            "## 📥 Backlog\n"
+            "- [ ] **[SPEC-MOVE-002]** Move spec | Workspace: /tmp/x\n"
+            "\n## 🚨 Expedited\n"
+        )
+        result = overseer_service.move_spec("SPEC-MOVE-002", "expedited")
+        self.assertTrue(result["success"])
+        content = self.board_path.read_text()
+        self.assertIn("#p0", content)
+
+    def test_move_from_expedited_strips_p0(self):
+        self._write_board(
+            "## 🚨 Expedited\n"
+            "- [ ] **[SPEC-MOVE-003]** Move spec #p0 | Workspace: /tmp/x\n"
+            "\n## ⏳ Queued\n"
+        )
+        result = overseer_service.move_spec("SPEC-MOVE-003", "queued")
+        self.assertTrue(result["success"])
+        content = self.board_path.read_text()
+        self.assertNotIn("#p0", content)
+
+    def test_move_to_paused(self):
+        self._write_board(
+            "## ⏳ Queued\n"
+            "- [ ] **[SPEC-MOVE-004]** Move spec | Workspace: /tmp/x\n"
+            "\n## ⏸️ Paused\n"
+        )
+        result = overseer_service.move_spec("SPEC-MOVE-004", "paused")
+        self.assertTrue(result["success"])
+        content = self.board_path.read_text()
+        paused_idx = content.index("## ⏸️ Paused")
+        card_idx = content.index("SPEC-MOVE-004")
+        self.assertGreater(card_idx, paused_idx)
+
+    def test_move_invalid_column_400(self):
+        from fastapi import HTTPException
+        self._write_board(
+            "## 📥 Backlog\n"
+            "- [ ] **[SPEC-MOVE-005]** Move spec | Workspace: /tmp/x\n"
+        )
+        with self.assertRaises(HTTPException) as ctx:
+            overseer_service.move_spec("SPEC-MOVE-005", "nonsense")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+
+class TestSpecHk011FeedbackRequeue(unittest.TestCase):
+    """SPEC-HK-011: Re-queue with operator review feedback."""
+
+    def setUp(self):
+        self._old_board = os.environ.get("HERMES_BOARD")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.board_path = Path(self._tmpdir.name) / "Kanban-Spec-Queue.md"
+        ws_root = Path(self._tmpdir.name) / "ws"
+        self.specs_dir = ws_root / "specs"
+        self.specs_dir.mkdir(parents=True)
+        self.spec_file = self.specs_dir / "SPEC-FEED-001.md"
+        self.patch_commit = patch.object(overseer_service, "_commit_vault_changes", return_value=True)
+        self.patch_spec_commit = patch.object(overseer_service, "_commit_spec_file", return_value=True)
+        self.patch_commit.start()
+        self.patch_spec_commit.start()
+
+    def tearDown(self):
+        self.patch_commit.stop()
+        self.patch_spec_commit.stop()
+        if self._old_board:
+            os.environ["HERMES_BOARD"] = self._old_board
+        else:
+            os.environ.pop("HERMES_BOARD", None)
+        self._tmpdir.cleanup()
+
+    def _setup(self, expedite: bool):
+        ws = str(Path(self._tmpdir.name) / "ws")
+        self.spec_file.write_text("# SPEC-FEED-001\n\nBody text\n", encoding="utf-8")
+        self.board_path.write_text(
+            f"## 🧪 Review & Ready to Test\n"
+            f"- [x] **[SPEC-FEED-001]** Feed spec | Workspace: {ws}\n"
+            f"\n## ⏳ Queued\n",
+            encoding="utf-8",
+        )
+        os.environ["HERMES_BOARD"] = str(self.board_path)
+
+    def test_requeue_appends_feedback_and_moves_to_queued(self):
+        self._setup(expedite=False)
+        result = overseer_service.requeue_with_feedback(
+            "SPEC-FEED-001", "Please fix the rendering."
+        )
+        self.assertTrue(result["success"])
+        self.assertFalse(result["expedited"])
+
+        # Feedback section written to spec file
+        sf = self.spec_file.read_text()
+        self.assertIn("## Operator Review Feedback", sf)
+        self.assertIn("Please fix the rendering.", sf)
+
+        # Card moved to Queued, unchecked [x] -> [ ], tagged feedback-pending
+        content = self.board_path.read_text()
+        self.assertRegex(content, r"(?m)^- \[ \] .*SPEC-FEED-001.*#feedback-pending")
+
+    def test_requeue_expedite_moves_to_expedited(self):
+        self._setup(expedite=True)
+        result = overseer_service.requeue_with_feedback(
+            "SPEC-FEED-001", "This is urgent.", expedite=True
+        )
+        self.assertTrue(result["success"])
+        self.assertTrue(result["expedited"])
+        content = self.board_path.read_text()
+        self.assertRegex(content, r"(?m)^- \[ \] .*SPEC-FEED-001.*#feedback-pending")
+
+    def test_requeue_empty_feedback_400(self):
+        from fastapi import HTTPException
+        self._setup(expedite=False)
+        with self.assertRaises(HTTPException) as ctx:
+            overseer_service.requeue_with_feedback("SPEC-FEED-001", "   ")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+
+class TestSpecHk011AvailabilityUrls(unittest.TestCase):
+    """SPEC-HK-011: Spec-aware availability URLs & test instructions."""
+
+    def setUp(self):
+        self._old_board = os.environ.get("HERMES_BOARD")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.board_path = Path(self._tmpdir.name) / "Kanban-Spec-Queue.md"
+
+    def tearDown(self):
+        if self._old_board:
+            os.environ["HERMES_BOARD"] = self._old_board
+        else:
+            os.environ.pop("HERMES_BOARD", None)
+        self._tmpdir.cleanup()
+
+    def _board_with(self, spec_id: str):
+        ws = "/home/jagosan/repos/playground"
+        self.board_path.write_text(
+            f"## 📥 Backlog\n- [ ] **[{spec_id}]** Play spec | Workspace: {ws}\n",
+            encoding="utf-8",
+        )
+        os.environ["HERMES_BOARD"] = str(self.board_path)
+
+    def test_mandalorian_smoke_only(self):
+        self._board_with("SPEC-PLAY-041")
+        data = overseer_service.get_spec_details("SPEC-PLAY-041")
+        avail = data["availability"]
+        urls_str = str(avail.get("urls", []))
+        # main.ts missing -> no dead :5175 browser link
+        self.assertNotIn("localhost:5175", urls_str)
+        self.assertEqual(
+            avail.get("note"), "Smoke-test only (browser client pending SPEC-PLAY-041)"
+        )
+        self.assertIn("npm run smoke", avail["test_instructions"])
+
+    def test_lunar_frontier(self):
+        self._board_with("SPEC-PLAY-030")
+        data = overseer_service.get_spec_details("SPEC-PLAY-030")
+        avail = data["availability"]
+        urls_str = str(avail.get("urls", []))
+        self.assertIn("http://localhost:5174", urls_str)
+        self.assertIn("https://playground.jagosan.com", urls_str)
+
+    def test_root_playground_lobby(self):
+        self._board_with("SPEC-PLAY-005")
+        data = overseer_service.get_spec_details("SPEC-PLAY-005")
+        avail = data["availability"]
+        urls_str = str(avail.get("urls", []))
+        self.assertIn("http://localhost:5173", urls_str)
+
+
 if __name__ == "__main__":
     unittest.main()
