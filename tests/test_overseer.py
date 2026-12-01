@@ -1312,5 +1312,237 @@ vm.runInContext(code, sandbox);
         self.assertIn("ALL_UI_CHECKS_PASSED", proc.stdout)
 
 
+class TestSpecHk012Phase4LearningsVerification(unittest.TestCase):
+    """SPEC-HK-012 Phase 4 (TASK-HK-158): End-to-end verification of overseer_learnings.json CRUD,
+    deduplication, apply_learning SKILL.md patching, dismiss_learning, stall postmortem recovery,
+    and get_state() serialization.
+    """
+
+    def setUp(self):
+        import sys
+        scripts_dir = "/home/jagosan/scripts"
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import cr_learnings  # type: ignore
+        self.cr_learnings = cr_learnings
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.learnings_file = self.tmp / "overseer_learnings.json"
+        self.skills_root = self.tmp / "skills"
+        self.skill_dir = self.skills_root / "homelab" / "pantheon-swarm"
+        self.skill_dir.mkdir(parents=True)
+        self.skill_file = self.skill_dir / "SKILL.md"
+        self.skill_file.write_text(
+            "# Pantheon Swarm Orchestrator\n\n"
+            "## Code Generation Pitfalls & Strict Contracts\n\n"
+            "- **Baseline Pitfall Rule:** Always strip inherited PYTHONPATH when running venv pytest.\n\n"
+            "## Step 4: Piglet\n\n"
+            "- Run unit tests.\n",
+            encoding="utf-8",
+        )
+        self.board_path = self.tmp / "Kanban-Spec-Queue.md"
+        self.board_path.write_text(
+            "## 🚧 Running\n"
+            "- [/] **[SPEC-HK-012]** Overseer Meta-Learning | Workspace: /home/jagosan/repos/HermesKarma\n",
+            encoding="utf-8",
+        )
+        self.runner_state_path = self.tmp / "cr_runner_state.json"
+        self.runner_paused_path = self.tmp / "runner_paused"
+        self.governor_paused_path = self.tmp / "governor_paused"
+
+        self._env_backup = {
+            k: os.environ.get(k)
+            for k in (
+                "OVERSEER_LEARNINGS_PATH",
+                "HERMES_SKILLS_DIR",
+                "HERMES_HOME_DIR",
+                "CR_LEARNINGS_DISABLE_LLM",
+                "HERMES_BOARD",
+                "HERMES_CR_RUNNER_STATE",
+            )
+        }
+        os.environ["OVERSEER_LEARNINGS_PATH"] = str(self.learnings_file)
+        os.environ["HERMES_SKILLS_DIR"] = str(self.skills_root)
+        os.environ["HERMES_HOME_DIR"] = str(self.tmp)
+        os.environ["CR_LEARNINGS_DISABLE_LLM"] = "1"
+        os.environ["HERMES_BOARD"] = str(self.board_path)
+        os.environ["HERMES_CR_RUNNER_STATE"] = str(self.runner_state_path)
+
+        self.p_runner_paused = patch("api.services.overseer_service.RUNNER_PAUSED_PATH", self.runner_paused_path)
+        self.p_gov_paused = patch("api.services.overseer_service.GOVERNOR_PAUSED_PATH", self.governor_paused_path)
+        self.p_state_path = patch("api.services.overseer_service.CR_RUNNER_STATE_PATH", self.runner_state_path)
+        self.p_runner_paused.start()
+        self.p_gov_paused.start()
+        self.p_state_path.start()
+
+    def tearDown(self):
+        self.p_runner_paused.stop()
+        self.p_gov_paused.stop()
+        self.p_state_path.stop()
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmpdir.cleanup()
+
+    def test_overseer_learnings_crud_and_sequential_ids(self):
+        """Test load_learnings, save_learnings, propose_learning, find_learning, and pending_learnings."""
+        cl = self.cr_learnings
+        self.assertEqual(cl.load_learnings(), [])
+
+        entry1 = cl.propose_learning(
+            "feedback",
+            "SPEC-HK-012",
+            "Always enforce explicit timeout=180 when invoking woods summon or restore in subshells.",
+        )
+        self.assertIsNotNone(entry1)
+        self.assertEqual(entry1["status"], "pending")
+        self.assertEqual(entry1["source"], "feedback")
+        self.assertEqual(entry1["spec_id"], "SPEC-HK-012")
+        self.assertEqual(entry1["target_skill"], "homelab/pantheon-swarm")
+        self.assertTrue(entry1["id"].endswith("-001"))
+
+        entry2 = cl.propose_learning(
+            "stall_postmortem",
+            "SPEC-HK-012",
+            "Runner crashed due to WebGL uniform binding exception inside NullEngine headless pass.",
+        )
+        self.assertIsNotNone(entry2)
+        self.assertTrue(entry2["id"].endswith("-002"))
+
+        all_items = cl.load_learnings()
+        self.assertEqual(len(all_items), 2)
+        self.assertEqual(len(cl.pending_learnings()), 2)
+        self.assertEqual(cl.find_learning(entry1["id"])["title"], entry1["title"])
+        self.assertIsNone(cl.find_learning("learn-nonexistent"))
+
+    def test_deduplication_against_store_and_skill_md(self):
+        """Test that duplicate candidates (against store or existing SKILL.md) are suppressed."""
+        cl = self.cr_learnings
+        # 1. Propose a novel rule
+        context = "Never call Raw read_text without errors=replace when scanning macro-goal markdown files."
+        first = cl.propose_learning("feedback", "SPEC-HK-012", context)
+        self.assertIsNotNone(first)
+
+        # 2. Proposing the same or near-identical rule again is suppressed
+        dup_store = cl.propose_learning("feedback", "SPEC-HK-012", context)
+        self.assertIsNone(dup_store)
+
+        # 3. Dismissing the entry still keeps it suppressed against future re-proposals
+        cl.dismiss_learning(first["id"])
+        dup_after_dismiss = cl.propose_learning("feedback", "SPEC-HK-012", context)
+        self.assertIsNone(dup_after_dismiss)
+
+        # 4. Proposing a rule that already exists in SKILL.md is suppressed
+        dup_skill = cl.propose_learning(
+            "feedback",
+            "SPEC-HK-012",
+            "Baseline Pitfall Rule: Always strip inherited PYTHONPATH when running venv pytest.",
+        )
+        self.assertIsNone(dup_skill)
+
+    def test_apply_learning_patches_temp_skill_md_and_fallback_heading(self):
+        """Test apply_learning inserts proposed_rule under Code Generation Pitfalls & Strict Contracts."""
+        cl = self.cr_learnings
+        entry = cl.propose_learning(
+            "feedback",
+            "SPEC-HK-012",
+            "Ensure atomic tempfile os.replace writes for overseer_learnings.json to prevent partial reads.",
+        )
+        self.assertIsNotNone(entry)
+
+        applied = overseer_service.apply_learning(entry["id"])
+        self.assertTrue(applied["success"])
+        self.assertEqual(applied["learning"]["status"], "applied")
+        self.assertIn("applied_at", applied["learning"])
+
+        skill_text = self.skill_file.read_text(encoding="utf-8")
+        pitfall_idx = skill_text.index("## Code Generation Pitfalls & Strict Contracts")
+        next_sec_idx = skill_text.index("## Step 4: Piglet")
+        rule_idx = skill_text.index(entry["proposed_rule"])
+        self.assertGreater(rule_idx, pitfall_idx)
+        self.assertLess(rule_idx, next_sec_idx)
+
+        # Applying an already-applied learning returns None in cr_learnings / 404 in service
+        self.assertIsNone(cl.apply_learning(entry["id"]))
+
+        # Also verify fallback when target SKILL.md has no Pitfalls heading yet
+        other_skill_dir = self.skills_root / "devops" / "custom-skill"
+        other_skill_dir.mkdir(parents=True)
+        other_skill_file = other_skill_dir / "SKILL.md"
+        other_skill_file.write_text("# Custom Skill\n\nIntro paragraph.\n", encoding="utf-8")
+
+        entry_other = cl.propose_learning(
+            "feedback",
+            "SPEC-HK-012",
+            "Always verify systemd user bus XDG_RUNTIME_DIR before restarting user services.",
+            target_skill="devops/custom-skill",
+        )
+        self.assertIsNotNone(entry_other)
+        cl.apply_learning(entry_other["id"])
+        other_text = other_skill_file.read_text(encoding="utf-8")
+        self.assertIn("## Code Generation Pitfalls & Strict Contracts", other_text)
+        self.assertIn(entry_other["proposed_rule"], other_text)
+
+    def test_dismiss_learning_hides_from_get_state_serialization(self):
+        """Test dismiss_learning marks status dismissed and excludes it from get_state() serialization."""
+        cl = self.cr_learnings
+        e1 = cl.propose_learning(
+            "feedback",
+            "SPEC-HK-012",
+            "Rule alpha: validate websocket frame boundaries before JSON decoding.",
+        )
+        e2 = cl.propose_learning(
+            "stall_postmortem",
+            "SPEC-HK-012",
+            "Rule beta: timeout stall recovery requires resetting deferred queue metrics.",
+        )
+        self.assertIsNotNone(e1)
+        self.assertIsNotNone(e2)
+
+        state_before = overseer_service.get_state()
+        serialized = json.loads(json.dumps(state_before))
+        self.assertEqual(len(serialized["learnings"]), 2)
+
+        res = overseer_service.dismiss_learning(e1["id"])
+        self.assertTrue(res["success"])
+        self.assertEqual(res["learning"]["status"], "dismissed")
+
+        state_after = overseer_service.get_state()
+        self.assertEqual(len(state_after["learnings"]), 1)
+        self.assertEqual(state_after["learnings"][0]["id"], e2["id"])
+
+    def test_stall_postmortem_recovery_records_candidate_learning(self):
+        """Acceptance Criterion 3: Runner stall recoveries (runner_paused -> resume) record a candidate postmortem rule."""
+        self.runner_paused_path.write_text("Paused on stall\n", encoding="utf-8")
+        self.runner_state_path.write_text(
+            json.dumps({
+                "stall_count": 3,
+                "last_status": "PHASE_FAILED",
+                "last_spec": "SPEC-HK-012",
+                "remediation_tried": "engine_swap,cr_diagnose",
+            }),
+            encoding="utf-8",
+        )
+
+        res = overseer_service.resume_runner()
+        self.assertTrue(res["success"])
+        self.assertFalse(self.runner_paused_path.exists())
+
+        # Wait briefly for background daemon thread to write candidate learning
+        for _ in range(30):
+            if len(overseer_service.get_state()["learnings"]) > 0:
+                break
+            time.sleep(0.02)
+
+        learnings = overseer_service.get_state()["learnings"]
+        self.assertEqual(len(learnings), 1)
+        self.assertEqual(learnings[0]["source"], "stall_postmortem")
+        self.assertEqual(learnings[0]["spec_id"], "SPEC-HK-012")
+        self.assertEqual(learnings[0]["status"], "pending")
+
+
 if __name__ == "__main__":
     unittest.main()

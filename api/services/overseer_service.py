@@ -827,11 +827,22 @@ class OverseerService:
                 GOVERNOR_PAUSED_PATH.unlink()
                 removed.append(str(GOVERNOR_PAUSED_PATH))
 
-            # Reset stall_count in cr_runner_state.json
+            # Reset stall_count in cr_runner_state.json and trigger stall postmortem if recovering from failure
             try:
                 state_path = CR_RUNNER_STATE_PATH
                 if state_path.exists():
                     state = json.loads(state_path.read_text(encoding="utf-8"))
+                    last_spec = state.get("last_spec")
+                    last_status = str(state.get("last_status") or "")
+                    stall_count = int(state.get("stall_count") or 0)
+                    if last_spec and (last_status in ("NO_PHASES_FOUND", "PHASE_FAILED") or stall_count >= 2):
+                        self._trigger_propose_learning_async(
+                            "stall_postmortem",
+                            str(last_spec),
+                            f"Runner resumed from pause lock after {stall_count} consecutive "
+                            f"{last_status or 'stall'} failures on {last_spec}; the fix applied "
+                            f"during the pause should be recorded as a durable rule.",
+                        )
                     state["stall_count"] = 0
                     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
                     removed.append(f"Reset stall_count in {state_path}")
