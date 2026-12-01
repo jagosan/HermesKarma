@@ -3680,6 +3680,7 @@ async function sendSpecBackToQueue() {
 function renderOverseerLearnings(learnings) {
   const cardEl = document.getElementById('overseerLearningsCard');
   const badgeEl = document.getElementById('overseerLearningsCountBadge');
+  const tabBadgeEl = document.getElementById('overseerTabLearningsBadge');
   const containerEl = document.getElementById('overseerLearningsContainer');
   if (!cardEl || !containerEl) return;
 
@@ -3689,6 +3690,10 @@ function renderOverseerLearnings(learnings) {
 
   if (badgeEl) {
     badgeEl.textContent = String(pendingList.length);
+  }
+  if (tabBadgeEl) {
+    tabBadgeEl.textContent = String(pendingList.length);
+    tabBadgeEl.classList.toggle('hidden', pendingList.length === 0);
   }
 
   if (pendingList.length === 0) {

@@ -1095,6 +1095,7 @@ class TestSpecHk012OverseerLearningsUI(unittest.TestCase):
         self.assertIn('id="overseerLearningsCard"', self.index_html)
         self.assertIn("Proposed System Learnings", self.index_html)
         self.assertIn('id="overseerLearningsCountBadge"', self.index_html)
+        self.assertIn('id="overseerTabLearningsBadge"', self.index_html)
         self.assertIn('id="overseerLearningsContainer"', self.index_html)
 
     def test_index_html_has_checked_by_default_extract_learning_checkbox(self):
@@ -1109,6 +1110,7 @@ class TestSpecHk012OverseerLearningsUI(unittest.TestCase):
         self.assertIn("renderOverseerLearnings", self.app_js)
         self.assertIn("overseerApplyLearning", self.app_js)
         self.assertIn("overseerDismissLearning", self.app_js)
+        self.assertIn("overseerTabLearningsBadge", self.app_js)
         self.assertIn("Apply to Skill", self.app_js)
         self.assertIn("Dismiss", self.app_js)
         self.assertIn("bg-emerald-600", self.app_js)
