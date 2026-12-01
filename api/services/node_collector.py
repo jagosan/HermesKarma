@@ -778,6 +778,15 @@ class NodeTelemetryCollector:
             else:
                 # Node unreachable or inference server down
                 telemetry["status"] = "offline"
+                telemetry["cluster_telltales"] = {
+                    "gear": "P",
+                    "active_slots": 0,
+                    "total_slots": 1,
+                    "is_generating": False,
+                    "is_throttled": False,
+                    "oom_alert": False,
+                    "tailscale_online": False,
+                }
                 telemetry["alerts"].append(
                     f"Remote endpoint unreachable at {target_host}:{ollama_port} ({inf_res.get('error')})"
                 )

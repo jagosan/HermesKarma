@@ -830,8 +830,7 @@ class TestSpecHk011AvailabilityUrls(unittest.TestCase):
             os.environ.pop("HERMES_BOARD", None)
         self._tmpdir.cleanup()
 
-    def _board_with(self, spec_id: str):
-        ws = "/home/jagosan/repos/playground"
+    def _board_with(self, spec_id: str, ws: str = "/home/jagosan/repos/playground"):
         self.board_path.write_text(
             f"## 📥 Backlog\n- [ ] **[{spec_id}]** Play spec | Workspace: {ws}\n",
             encoding="utf-8",
@@ -839,7 +838,8 @@ class TestSpecHk011AvailabilityUrls(unittest.TestCase):
         os.environ["HERMES_BOARD"] = str(self.board_path)
 
     def test_mandalorian_smoke_only(self):
-        self._board_with("SPEC-PLAY-041")
+        ws = str(Path(self._tmpdir.name) / "playground")
+        self._board_with("SPEC-PLAY-041", ws=ws)
         data = overseer_service.get_spec_details("SPEC-PLAY-041")
         avail = data["availability"]
         urls_str = str(avail.get("urls", []))

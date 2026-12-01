@@ -588,9 +588,8 @@ class OverseerService:
                 elif 25 <= play_num <= 39:
                     is_lunar = True
 
-            mandalorian_main_ts = Path(
-                "/home/jagosan/repos/playground/games/mandalorian/src/client/main.ts"
-            )
+            ws_root = Path(workspace) if workspace else Path("/home/jagosan/repos/playground")
+            mandalorian_main_ts = ws_root / "games/mandalorian/src/client/main.ts"
 
             if is_mandalorian:
                 if mandalorian_main_ts.exists():
