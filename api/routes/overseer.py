@@ -36,6 +36,12 @@ async def get_overview():
     return overseer_service.get_overview()
 
 
+@router.get("/state")
+async def get_state():
+    """Alias for /overview returning unified Overseer state including pending learnings (SPEC-HK-012)."""
+    return overseer_service.get_state()
+
+
 @router.get("/spec/{spec_id}")
 async def get_spec_details(spec_id: str):
     """Get detailed information for a specific spec."""
@@ -153,13 +159,16 @@ async def stream_overseer_updates(
 
 
 class OverseerActionRequest(BaseModel):
-    """Operator action request payload (SPEC-HK-011)."""
+    """Operator action request payload (SPEC-HK-011 / SPEC-HK-012)."""
     action: Optional[str] = None
     spec_id: Optional[str] = None
     notes: Optional[str] = ""
     target_column: Optional[str] = None
     feedback: Optional[str] = None
     expedite: Optional[bool] = False
+    extract_learning: Optional[bool] = True
+    learning_id: Optional[str] = None
+    id: Optional[str] = None
 
 
 @router.post("/action")
@@ -176,6 +185,8 @@ async def execute_action(action_request: OverseerActionRequest):
         "step_phase",
         "move_spec",
         "requeue_with_feedback",
+        "apply_learning",
+        "dismiss_learning",
     ]
 
     if not action:
@@ -188,6 +199,11 @@ async def execute_action(action_request: OverseerActionRequest):
     if action in ["expedite_spec", "archive_spec", "move_spec", "requeue_with_feedback"]:
         if not spec_id:
             raise HTTPException(status_code=400, detail="spec_id is required for this action")
+
+    learning_id = action_request.learning_id or action_request.id or action_request.spec_id
+    if action in ["apply_learning", "dismiss_learning"]:
+        if not learning_id:
+            raise HTTPException(status_code=400, detail="learning_id is required for this action")
 
     try:
         if action == "pause_runner":
@@ -205,11 +221,17 @@ async def execute_action(action_request: OverseerActionRequest):
                 raise HTTPException(status_code=400, detail="target_column is required for move_spec")
             result = overseer_service.move_spec(spec_id, action_request.target_column)
         elif action == "requeue_with_feedback":
+            extract_learning = True if action_request.extract_learning is None else bool(action_request.extract_learning)
             result = overseer_service.requeue_with_feedback(
                 spec_id,
                 feedback=action_request.feedback or "",
                 expedite=bool(action_request.expedite),
+                extract_learning=extract_learning,
             )
+        elif action == "apply_learning":
+            result = overseer_service.apply_learning(learning_id)
+        elif action == "dismiss_learning":
+            result = overseer_service.dismiss_learning(learning_id)
 
         return result
     except HTTPException:

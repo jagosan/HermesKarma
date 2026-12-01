@@ -7,6 +7,8 @@ import json
 import subprocess
 import os
 import re
+import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,9 +16,18 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 
+SCRIPTS_DIR = Path(os.environ.get("CR_LEARNINGS_SCRIPTS_DIR", "/home/jagosan/scripts"))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+try:
+    import cr_learnings  # type: ignore
+except Exception:  # pragma: no cover - graceful fallback if script missing
+    cr_learnings = None  # type: ignore
+
 
 # Constants
 HERMES_DIR = Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
+OVERSEER_LEARNINGS_PATH = HERMES_DIR / "overseer_learnings.json"
 KANBAN_SPEC_QUEUE_PATH = HERMES_DIR.parent / "obsidian/vault/boards/Kanban-Spec-Queue.md"
 GOALS_DIR = HERMES_DIR.parent / "obsidian/vault/goals"
 CR_RUNNER_STATE_PATH = Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser() / "cr_runner_state.json"
@@ -254,11 +265,32 @@ class OverseerService:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
 
+    def parse_pending_learnings(self) -> List[Dict[str, Any]]:
+        """Read pending candidate learnings from overseer_learnings.json (SPEC-HK-012)."""
+        env_path = os.environ.get("OVERSEER_LEARNINGS_PATH")
+        if env_path:
+            path = Path(env_path).expanduser()
+        elif os.environ.get("HERMES_HOME_DIR"):
+            path = Path(os.environ["HERMES_HOME_DIR"]).expanduser() / "overseer_learnings.json"
+        else:
+            path = OVERSEER_LEARNINGS_PATH
+        content = self._read_file_safe(path)
+        if not content:
+            return []
+        try:
+            data = json.loads(content)
+            if not isinstance(data, list):
+                return []
+            return [e for e in data if isinstance(e, dict) and e.get("status") == "pending"]
+        except (json.JSONDecodeError, TypeError):
+            return []
+
     def get_overview(self) -> Dict[str, Any]:
         """Get complete unified state overview."""
         kanban = self.parse_kanban_spec_queue()
         goals = self.parse_goals()
         runner_state = self.parse_cr_runner_state()
+        learnings = self.parse_pending_learnings()
 
         # Evaluate attention items (needs_input and stalled)
         needs_input_items = self._evaluate_needs_input(goals, kanban)
@@ -269,6 +301,7 @@ class OverseerService:
             "kanban_spec_queue": kanban,
             "goals": goals,
             "runner_state": runner_state,
+            "learnings": learnings,
             "attention": {
                 "needs_input": needs_input_items,
                 "stalled": stalled_items,
@@ -279,6 +312,10 @@ class OverseerService:
                 },
             },
         }
+
+    def get_state(self) -> Dict[str, Any]:
+        """Alias for get_overview() (SPEC-HK-012)."""
+        return self.get_overview()
 
     def _evaluate_needs_input(self, goals: List[Dict], kanban: Dict) -> List[Dict[str, Any]]:
         """Evaluate which items need human input."""
@@ -1145,8 +1182,43 @@ class OverseerService:
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to move spec: {str(e)}")
 
-    def requeue_with_feedback(self, spec_id: str, feedback: str, expedite: bool = False) -> Dict[str, Any]:
-        """Append operator review feedback and send the spec back to Queued/Expedited (SPEC-HK-011)."""
+    def _trigger_propose_learning_async(
+        self,
+        source: str,
+        spec_id: str,
+        context_text: str,
+        target_skill: Optional[str] = None,
+    ) -> Optional[threading.Thread]:
+        """Fire cr_learnings.propose_learning asynchronously in a background daemon thread."""
+        mod = cr_learnings
+        if mod is None:
+            return None
+
+        def _worker():
+            try:
+                if target_skill:
+                    mod.propose_learning(source, spec_id, context_text, target_skill=target_skill)
+                else:
+                    mod.propose_learning(source, spec_id, context_text)
+            except Exception:
+                pass
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"overseer-learning-{spec_id}",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def requeue_with_feedback(
+        self,
+        spec_id: str,
+        feedback: str,
+        expedite: bool = False,
+        extract_learning: bool = True,
+    ) -> Dict[str, Any]:
+        """Append operator review feedback and send the spec back to Queued/Expedited (SPEC-HK-011 / SPEC-HK-012)."""
         try:
             if not feedback or not feedback.strip():
                 raise HTTPException(status_code=400, detail="Feedback text is required")
@@ -1176,17 +1248,73 @@ class OverseerService:
             self._commit_vault_changes(f"chore(spec-queue): requeue {spec_id} with feedback")
             self._commit_spec_file(spec_path, f"docs(spec): operator review feedback for {spec_id}")
 
+            if extract_learning:
+                self._trigger_propose_learning_async("feedback", spec_id, feedback)
+
             return {
                 "success": True,
                 "action": "requeue_with_feedback",
                 "message": f"Spec {spec_id} sent back to {'Expedited' if expedite else 'Queued'} with feedback",
                 "spec_id": spec_id,
                 "expedited": expedite,
+                "extract_learning": bool(extract_learning),
             }
         except HTTPException:
             raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to requeue spec: {str(e)}")
+
+    def apply_learning(self, learning_id: str) -> Dict[str, Any]:
+        """Apply a pending candidate learning to its target SKILL.md (SPEC-HK-012)."""
+        try:
+            if not learning_id or not str(learning_id).strip():
+                raise HTTPException(status_code=400, detail="learning_id is required")
+            if cr_learnings is None:
+                raise HTTPException(status_code=500, detail="cr_learnings module is unavailable")
+
+            applied = cr_learnings.apply_learning(str(learning_id).strip())
+            if not applied:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Pending learning {learning_id} not found or already resolved",
+                )
+            return {
+                "success": True,
+                "action": "apply_learning",
+                "message": f"Learning {learning_id} applied to {applied.get('target_skill', 'skill')}",
+                "learning_id": learning_id,
+                "learning": applied,
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to apply learning: {str(e)}")
+
+    def dismiss_learning(self, learning_id: str) -> Dict[str, Any]:
+        """Mark a candidate learning as dismissed (SPEC-HK-012)."""
+        try:
+            if not learning_id or not str(learning_id).strip():
+                raise HTTPException(status_code=400, detail="learning_id is required")
+            if cr_learnings is None:
+                raise HTTPException(status_code=500, detail="cr_learnings module is unavailable")
+
+            dismissed = cr_learnings.dismiss_learning(str(learning_id).strip())
+            if not dismissed:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Learning {learning_id} not found",
+                )
+            return {
+                "success": True,
+                "action": "dismiss_learning",
+                "message": f"Learning {learning_id} dismissed",
+                "learning_id": learning_id,
+                "learning": dismissed,
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to dismiss learning: {str(e)}")
 
     def step_phase(self) -> Dict[str, Any]:
         """Execute one non-blocking step of the runner."""

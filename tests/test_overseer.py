@@ -757,10 +757,13 @@ class TestSpecHk011FeedbackRequeue(unittest.TestCase):
         self.spec_file = self.specs_dir / "SPEC-FEED-001.md"
         self.patch_commit = patch.object(overseer_service, "_commit_vault_changes", return_value=True)
         self.patch_spec_commit = patch.object(overseer_service, "_commit_spec_file", return_value=True)
+        self.patch_propose = patch.object(overseer_service, "_trigger_propose_learning_async", return_value=None)
         self.patch_commit.start()
         self.patch_spec_commit.start()
+        self.patch_propose.start()
 
     def tearDown(self):
+        self.patch_propose.stop()
         self.patch_commit.stop()
         self.patch_spec_commit.stop()
         if self._old_board:
@@ -864,6 +867,220 @@ class TestSpecHk011AvailabilityUrls(unittest.TestCase):
         avail = data["availability"]
         urls_str = str(avail.get("urls", []))
         self.assertIn("http://localhost:5173", urls_str)
+
+
+class TestSpecHk012OverseerLearningsBackend(unittest.TestCase):
+    """SPEC-HK-012 Phase 2: Overseer Backend API for candidate learnings."""
+
+    def setUp(self):
+        from api.main import app
+        self.client = TestClient(app)
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.learnings_file = self.tmp / "overseer_learnings.json"
+        self.skills_root = self.tmp / "skills"
+        self.skill_dir = self.skills_root / "homelab" / "pantheon-swarm"
+        self.skill_dir.mkdir(parents=True)
+        self.skill_file = self.skill_dir / "SKILL.md"
+        self.skill_file.write_text(
+            "# Pantheon Swarm Orchestrator\n\n"
+            "## Code Generation Pitfalls & Strict Contracts\n\n"
+            "- **Existing Rule:** Keep deterministic.\n\n"
+            "## Next Section\n\nbody\n",
+            encoding="utf-8",
+        )
+        self.board_path = self.tmp / "Kanban-Spec-Queue.md"
+        ws_root = self.tmp / "ws"
+        self.specs_dir = ws_root / "specs"
+        self.specs_dir.mkdir(parents=True)
+        self.spec_file = self.specs_dir / "SPEC-LEARN-001.md"
+        self.spec_file.write_text("# SPEC-LEARN-001\n\nBody text\n", encoding="utf-8")
+        self.board_path.write_text(
+            f"## 🧪 Review & Ready to Test\n"
+            f"- [x] **[SPEC-LEARN-001]** Learn spec | Workspace: {ws_root}\n"
+            f"\n## ⏳ Queued\n",
+            encoding="utf-8",
+        )
+
+        self._env_backup = {
+            k: os.environ.get(k)
+            for k in (
+                "OVERSEER_LEARNINGS_PATH",
+                "HERMES_SKILLS_DIR",
+                "HERMES_HOME_DIR",
+                "CR_LEARNINGS_DISABLE_LLM",
+                "HERMES_BOARD",
+            )
+        }
+        os.environ["OVERSEER_LEARNINGS_PATH"] = str(self.learnings_file)
+        os.environ["HERMES_SKILLS_DIR"] = str(self.skills_root)
+        os.environ["HERMES_HOME_DIR"] = str(self.tmp)
+        os.environ["CR_LEARNINGS_DISABLE_LLM"] = "1"
+        os.environ["HERMES_BOARD"] = str(self.board_path)
+
+        self.patch_commit = patch.object(overseer_service, "_commit_vault_changes", return_value=True)
+        self.patch_spec_commit = patch.object(overseer_service, "_commit_spec_file", return_value=True)
+        self.patch_commit.start()
+        self.patch_spec_commit.start()
+
+    def tearDown(self):
+        self.patch_commit.stop()
+        self.patch_spec_commit.stop()
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmpdir.cleanup()
+
+    def test_get_state_includes_pending_learnings_only(self):
+        sample = [
+            {
+                "id": "learn-20261129-001",
+                "source": "feedback",
+                "spec_id": "SPEC-LEARN-001",
+                "target_skill": "homelab/pantheon-swarm",
+                "title": "Pending Rule",
+                "rationale": "Why it matters",
+                "proposed_rule": "- **Pending Rule:** Do X.",
+                "status": "pending",
+                "created_at": "2026-11-29T21:00:00Z",
+            },
+            {
+                "id": "learn-20261129-002",
+                "source": "feedback",
+                "spec_id": "SPEC-LEARN-001",
+                "target_skill": "homelab/pantheon-swarm",
+                "title": "Applied Rule",
+                "rationale": "Already applied",
+                "proposed_rule": "- **Applied Rule:** Do Y.",
+                "status": "applied",
+                "created_at": "2026-11-29T21:01:00Z",
+            },
+            {
+                "id": "learn-20261129-003",
+                "source": "stall_postmortem",
+                "spec_id": "SPEC-LEARN-001",
+                "target_skill": "homelab/pantheon-swarm",
+                "title": "Dismissed Rule",
+                "rationale": "Ignored",
+                "proposed_rule": "- **Dismissed Rule:** Do Z.",
+                "status": "dismissed",
+                "created_at": "2026-11-29T21:02:00Z",
+            },
+        ]
+        self.learnings_file.write_text(json.dumps(sample), encoding="utf-8")
+
+        state = overseer_service.get_state()
+        self.assertIn("learnings", state)
+        self.assertEqual(len(state["learnings"]), 1)
+        self.assertEqual(state["learnings"][0]["id"], "learn-20261129-001")
+
+        # Also check /api/overseer/overview endpoint
+        res = self.client.get("/api/overseer/overview")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertIn("learnings", body)
+        self.assertEqual(len(body["learnings"]), 1)
+        self.assertEqual(body["learnings"][0]["id"], "learn-20261129-001")
+
+    def test_requeue_with_feedback_triggers_propose_learning_default_true(self):
+        with patch("api.services.overseer_service.cr_learnings") as mock_cl:
+            res = overseer_service.requeue_with_feedback(
+                "SPEC-LEARN-001",
+                "Always validate shader uniforms in headless NullEngine before render.",
+            )
+            self.assertTrue(res["success"])
+            self.assertTrue(res["extract_learning"])
+            # Wait briefly for daemon thread
+            for _ in range(20):
+                if mock_cl.propose_learning.called:
+                    break
+                time.sleep(0.01)
+            mock_cl.propose_learning.assert_called_once_with(
+                "feedback",
+                "SPEC-LEARN-001",
+                "Always validate shader uniforms in headless NullEngine before render.",
+            )
+
+    def test_requeue_with_feedback_extract_learning_false_skips_propose(self):
+        with patch("api.services.overseer_service.cr_learnings") as mock_cl:
+            res = overseer_service.requeue_with_feedback(
+                "SPEC-LEARN-001",
+                "One-off typo fix in header.",
+                extract_learning=False,
+            )
+            self.assertTrue(res["success"])
+            self.assertFalse(res["extract_learning"])
+            time.sleep(0.05)
+            mock_cl.propose_learning.assert_not_called()
+
+    def test_action_apply_and_dismiss_learning_endpoints(self):
+        sample = [
+            {
+                "id": "learn-20261129-010",
+                "source": "feedback",
+                "spec_id": "SPEC-LEARN-001",
+                "target_skill": "homelab/pantheon-swarm",
+                "title": "NullEngine Uniform Rule",
+                "rationale": "Prevent headless crash",
+                "proposed_rule": "- **NullEngine Uniform Rule:** Never bind WebGL uniforms directly in NullEngine.",
+                "status": "pending",
+                "created_at": "2026-11-29T21:00:00Z",
+            },
+            {
+                "id": "learn-20261129-011",
+                "source": "feedback",
+                "spec_id": "SPEC-LEARN-001",
+                "target_skill": "homelab/pantheon-swarm",
+                "title": "To Be Dismissed",
+                "rationale": "No longer relevant",
+                "proposed_rule": "- **To Be Dismissed:** Temporary note.",
+                "status": "pending",
+                "created_at": "2026-11-29T21:05:00Z",
+            },
+        ]
+        self.learnings_file.write_text(json.dumps(sample), encoding="utf-8")
+
+        # Apply first learning via /api/overseer/action
+        res_apply = self.client.post(
+            "/api/overseer/action",
+            json={"action": "apply_learning", "learning_id": "learn-20261129-010"},
+        )
+        self.assertEqual(res_apply.status_code, 200)
+        data_apply = res_apply.json()
+        self.assertTrue(data_apply["success"])
+        self.assertEqual(data_apply["action"], "apply_learning")
+        self.assertEqual(data_apply["learning"]["status"], "applied")
+
+        # Verify SKILL.md was patched
+        skill_content = self.skill_file.read_text(encoding="utf-8")
+        self.assertIn("NullEngine Uniform Rule", skill_content)
+
+        # Dismiss second learning via /api/overseer/action
+        res_dismiss = self.client.post(
+            "/api/overseer/action",
+            json={"action": "dismiss_learning", "learning_id": "learn-20261129-011"},
+        )
+        self.assertEqual(res_dismiss.status_code, 200)
+        data_dismiss = res_dismiss.json()
+        self.assertTrue(data_dismiss["success"])
+        self.assertEqual(data_dismiss["action"], "dismiss_learning")
+        self.assertEqual(data_dismiss["learning"]["status"], "dismissed")
+
+        # Pending learnings in get_state() should now be empty
+        self.assertEqual(overseer_service.get_state()["learnings"], [])
+
+        # Missing learning_id returns 400
+        res_bad = self.client.post("/api/overseer/action", json={"action": "apply_learning"})
+        self.assertEqual(res_bad.status_code, 400)
+
+        # Unknown learning_id returns 404
+        res_missing = self.client.post(
+            "/api/overseer/action",
+            json={"action": "dismiss_learning", "learning_id": "learn-nonexistent"},
+        )
+        self.assertEqual(res_missing.status_code, 404)
 
 
 if __name__ == "__main__":
