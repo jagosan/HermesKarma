@@ -1093,6 +1093,10 @@ class TestSpecHk012OverseerLearningsUI(unittest.TestCase):
 
     def test_index_html_has_proposed_learnings_card_and_badge(self):
         self.assertIn('id="overseerLearningsCard"', self.index_html)
+        self.assertRegex(
+            self.index_html,
+            r'<div[^>]*id="overseerLearningsCard"[^>]*class="[^"]*hidden',
+        )
         self.assertIn("Proposed System Learnings", self.index_html)
         self.assertIn('id="overseerLearningsCountBadge"', self.index_html)
         self.assertIn('id="overseerTabLearningsBadge"', self.index_html)
