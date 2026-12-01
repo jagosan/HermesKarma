@@ -3666,27 +3666,33 @@ async function sendSpecBackToQueue() {
     showOverseerToast('Please enter feedback before sending back to queue', true);
     return;
   }
+  const shouldExtract = extractEl ? Boolean(extractEl.checked) : true;
   await overseerAction('requeue_with_feedback', specId, {
     feedback,
     expedite: expediteEl ? expediteEl.checked : false,
-    extract_learning: extractEl ? Boolean(extractEl.checked) : true
+    extract_learning: shouldExtract
   });
   closeOverseerDetail();
+  if (shouldExtract) {
+    setTimeout(() => loadOverseer(), 600);
+  }
 }
 
 // ----------------------------------------------------
 // SPEC-HK-012: Proposed System Learnings UI & Actions
 // ----------------------------------------------------
+let currentOverseerLearnings = [];
+
 function renderOverseerLearnings(learnings) {
   const cardEl = document.getElementById('overseerLearningsCard');
   const badgeEl = document.getElementById('overseerLearningsCountBadge');
   const tabBadgeEl = document.getElementById('overseerTabLearningsBadge');
   const containerEl = document.getElementById('overseerLearningsContainer');
-  if (!cardEl || !containerEl) return;
 
   const pendingList = Array.isArray(learnings)
     ? learnings.filter(l => l && (!l.status || l.status === 'pending'))
     : [];
+  currentOverseerLearnings = pendingList;
 
   if (badgeEl) {
     badgeEl.textContent = String(pendingList.length);
@@ -3695,6 +3701,8 @@ function renderOverseerLearnings(learnings) {
     tabBadgeEl.textContent = String(pendingList.length);
     tabBadgeEl.classList.toggle('hidden', pendingList.length === 0);
   }
+
+  if (!cardEl || !containerEl) return;
 
   if (pendingList.length === 0) {
     cardEl.classList.add('hidden');
@@ -3717,11 +3725,11 @@ function renderOverseerLearnings(learnings) {
         <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
           <div class="space-y-1.5 min-w-0">
             <div class="flex items-center flex-wrap gap-2">
-              <span class="text-sm font-bold text-white">${escapeHtml(title)}</span>
-              <span class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-950/70 text-amber-300 border border-amber-500/30">${escapeHtml(source)} · ${escapeHtml(specId)}</span>
-              <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-brand-950/80 text-brand-300 border border-brand-500/30">${escapeHtml(targetSkill)}</span>
+              <span class="text-sm font-bold text-white" data-learning-field="title">${escapeHtml(title)}</span>
+              <span class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-950/70 text-amber-300 border border-amber-500/30" data-learning-field="source-spec">${escapeHtml(source)} · ${escapeHtml(specId)}</span>
+              <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-brand-950/80 text-brand-300 border border-brand-500/30" data-learning-field="target-skill">${escapeHtml(targetSkill)}</span>
             </div>
-            ${rationale ? `<p class="text-xs text-slate-300 leading-relaxed">${escapeHtml(rationale)}</p>` : ''}
+            ${rationale ? `<p class="text-xs text-slate-300 leading-relaxed" data-learning-field="rationale">${escapeHtml(rationale)}</p>` : ''}
           </div>
           <div class="flex items-center gap-2 shrink-0">
             <button onclick="overseerApplyLearning('${escapeHtml(id)}')" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-1.5 transition shadow-lg shadow-emerald-950/30">
@@ -3734,19 +3742,29 @@ function renderOverseerLearnings(learnings) {
             </button>
           </div>
         </div>
-        <div class="rounded-lg bg-slate-900/90 border border-slate-800/90 p-3 font-mono text-xs text-emerald-200 whitespace-pre-wrap overflow-x-auto">${escapeHtml(proposedRule)}</div>
+        <div class="rounded-lg bg-slate-900/90 border border-slate-800/90 p-3 font-mono text-xs text-emerald-200 whitespace-pre-wrap overflow-x-auto" data-learning-field="proposed-rule">${escapeHtml(proposedRule)}</div>
       </div>
     `;
   }).join('');
+
+  if (window.lucide && typeof window.lucide.createIcons === 'function') {
+    window.lucide.createIcons();
+  }
 }
 
 async function overseerApplyLearning(learningId) {
   if (!learningId) return;
+  if (Array.isArray(currentOverseerLearnings) && currentOverseerLearnings.length > 0) {
+    renderOverseerLearnings(currentOverseerLearnings.filter(l => l && l.id !== learningId));
+  }
   return overseerAction('apply_learning', null, { learning_id: learningId });
 }
 
 async function overseerDismissLearning(learningId) {
   if (!learningId) return;
+  if (Array.isArray(currentOverseerLearnings) && currentOverseerLearnings.length > 0) {
+    renderOverseerLearnings(currentOverseerLearnings.filter(l => l && l.id !== learningId));
+  }
   return overseerAction('dismiss_learning', null, { learning_id: learningId });
 }
 

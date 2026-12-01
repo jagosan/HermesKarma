@@ -1120,6 +1120,193 @@ class TestSpecHk012OverseerLearningsUI(unittest.TestCase):
         self.assertIn("rationale", self.app_js)
         self.assertIn("extract_learning", self.app_js)
 
+    def test_overseer_learnings_js_runtime_execution(self):
+        """Execute renderOverseerLearnings, apply, dismiss, and feedback checkbox in Node."""
+        import subprocess
+        repo_root = Path(__file__).resolve().parent.parent
+        app_js_path = repo_root / "api/static/app.js"
+        node_script = """
+const fs = require('fs');
+const vm = require('vm');
+
+const code = fs.readFileSync(process.argv[1], 'utf8');
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...cls) => cls.forEach(c => set.add(c)),
+    remove: (...cls) => cls.forEach(c => set.delete(c)),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return !!force;
+    },
+    contains: (c) => set.has(c),
+    toArray: () => Array.from(set),
+  };
+}
+
+const elements = {
+  overseerLearningsCard: { id: 'overseerLearningsCard', classList: makeClassList(['hidden']), innerHTML: '', textContent: '' },
+  overseerLearningsCountBadge: { id: 'overseerLearningsCountBadge', classList: makeClassList(), innerHTML: '', textContent: '0' },
+  overseerTabLearningsBadge: { id: 'overseerTabLearningsBadge', classList: makeClassList(['hidden']), innerHTML: '', textContent: '0' },
+  overseerLearningsContainer: { id: 'overseerLearningsContainer', classList: makeClassList(), innerHTML: '', textContent: '' },
+  overseerDetailDrawer: { id: 'overseerDetailDrawer', classList: makeClassList(['hidden']) },
+  overseerFeedbackInput: { id: 'overseerFeedbackInput', value: 'Extract a durable rule from this critique' },
+  overseerFeedbackExpedite: { id: 'overseerFeedbackExpedite', checked: true },
+  overseerFeedbackExtractLearning: { id: 'overseerFeedbackExtractLearning', checked: true },
+};
+
+const fetchCalls = [];
+const sandbox = {
+  window: { addEventListener: () => {}, lucide: { createIcons: () => {} } },
+  document: {
+    getElementById: (id) => elements[id] || null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: () => {},
+    createElement: (tag) => {
+      const el = { tagName: tag, id: '', className: '', innerHTML: '', textContent: '', classList: makeClassList() };
+      return el;
+    },
+    body: {
+      appendChild: (el) => { if (el.id) elements[el.id] = el; }
+    }
+  },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  fetch: async (url, opts) => {
+    fetchCalls.push({ url, opts: opts ? JSON.parse(opts.body) : null });
+    if (url === '/api/overseer/overview') {
+      return { ok: true, status: 200, json: async () => ({ learnings: [] }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, message: 'Learning updated' })
+    };
+  },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  console,
+  Date,
+  Math,
+  JSON,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  RegExp,
+  Map,
+  Set,
+  Promise,
+  Error,
+  encodeURIComponent,
+};
+sandbox.window.document = sandbox.document;
+sandbox.globalThis = sandbox;
+
+vm.createContext(sandbox);
+vm.runInContext(code, sandbox);
+
+(async () => {
+  // 1. Render empty learnings -> card & tab badge hidden
+  sandbox.window.renderOverseerLearnings([]);
+  if (!elements.overseerLearningsCard.classList.contains('hidden')) throw new Error('Card should be hidden when empty');
+  if (!elements.overseerTabLearningsBadge.classList.contains('hidden')) throw new Error('Tab badge should be hidden when empty');
+
+  // 2. Render 2 pending learnings + 1 already applied (should filter to 2)
+  const items = [
+    {
+      id: 'learn-20261201-001',
+      source: 'feedback',
+      spec_id: 'SPEC-HK-012',
+      target_skill: 'homelab/pantheon-swarm',
+      title: 'NullEngine Matrix Sync',
+      rationale: 'Prevent stale world matrices in headless mode',
+      proposed_rule: '- **NullEngine Matrix Sync:** Call computeWorldMatrix(true) before sampling.',
+      status: 'pending'
+    },
+    {
+      id: 'learn-20261201-002',
+      source: 'stall_postmortem',
+      spec_id: 'SPEC-HK-012',
+      target_skill: 'homelab/pantheon-swarm',
+      title: 'Port 11434 Collision Guard',
+      rationale: 'Avoid duplicate llama containers',
+      proposed_rule: '- **Port 11434 Collision Guard:** Stop active llama container first.',
+      status: 'pending'
+    },
+    {
+      id: 'learn-20261201-003',
+      source: 'spec_finish',
+      spec_id: 'SPEC-HK-011',
+      target_skill: 'homelab/pantheon-swarm',
+      title: 'Already Applied Rule',
+      rationale: 'Should not display',
+      proposed_rule: '- **Already Applied:** Done.',
+      status: 'applied'
+    }
+  ];
+  sandbox.window.renderOverseerLearnings(items);
+  if (elements.overseerLearningsCard.classList.contains('hidden')) throw new Error('Card should be visible when pending > 0');
+  if (elements.overseerTabLearningsBadge.classList.contains('hidden')) throw new Error('Tab badge should be visible when pending > 0');
+  if (elements.overseerLearningsCountBadge.textContent !== '2') throw new Error('Badge count should be 2');
+  if (elements.overseerTabLearningsBadge.textContent !== '2') throw new Error('Tab badge count should be 2');
+
+  const html = elements.overseerLearningsContainer.innerHTML;
+  if (!html.includes('NullEngine Matrix Sync')) throw new Error('Missing title');
+  if (!html.includes('feedback · SPEC-HK-012')) throw new Error('Missing source + spec_id pill');
+  if (!html.includes('homelab/pantheon-swarm')) throw new Error('Missing target_skill');
+  if (!html.includes('Prevent stale world matrices in headless mode')) throw new Error('Missing rationale');
+  if (!html.includes('computeWorldMatrix(true)')) throw new Error('Missing proposed_rule preview');
+  if (html.includes('Already Applied Rule')) throw new Error('Applied rule should be filtered out');
+
+  // 3. Apply first learning -> immediately decrements count to 1 and dispatches apply_learning
+  await sandbox.window.overseerApplyLearning('learn-20261201-001');
+  const applyCall = fetchCalls.find(c => c.url === '/api/overseer/action' && c.opts && c.opts.action === 'apply_learning');
+  if (!applyCall || applyCall.opts.learning_id !== 'learn-20261201-001') {
+    throw new Error('apply_learning action not dispatched properly');
+  }
+  if (!elements.overseerToast || !elements.overseerToast.innerHTML.includes('Learning updated')) {
+    throw new Error('Toast confirmation not rendered');
+  }
+
+  // 4. Dismiss second learning -> dispatches dismiss_learning
+  sandbox.window.renderOverseerLearnings([items[1]]);
+  await sandbox.window.overseerDismissLearning('learn-20261201-002');
+  const dismissCall = fetchCalls.find(c => c.url === '/api/overseer/action' && c.opts && c.opts.action === 'dismiss_learning');
+  if (!dismissCall || dismissCall.opts.learning_id !== 'learn-20261201-002') {
+    throw new Error('dismiss_learning action not dispatched properly');
+  }
+
+  // 5. Feedback submission includes extract_learning checkbox state
+  vm.runInContext("currentOverseerDetailSpecId = 'SPEC-HK-012';", sandbox);
+  await sandbox.window.sendSpecBackToQueue();
+  const fbCall = fetchCalls.find(c => c.url === '/api/overseer/action' && c.opts && c.opts.action === 'requeue_with_feedback');
+  if (!fbCall || fbCall.opts.extract_learning !== true || fbCall.opts.expedite !== true) {
+    throw new Error('requeue_with_feedback payload did not pass extract_learning=true');
+  }
+  console.log('ALL_UI_CHECKS_PASSED');
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_script, str(app_js_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node UI test failed: {proc.stderr}\n{proc.stdout}")
+        self.assertIn("ALL_UI_CHECKS_PASSED", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
