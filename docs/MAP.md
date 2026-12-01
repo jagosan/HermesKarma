@@ -73,7 +73,8 @@
 - `#overseerRunnerHUD`: Autonomous Runner HUD (Status pill, resident engine, spend counter, quick actions)
 - `#overseerGoalsGrid`: Macro-Goals Roadmaps & Progress Matrix
 - `#overseerKanbanBoard`: Central Spec Queue 6-column dynamic board (Backlog, Queued, Expedited, Running, Paused, Review)
-- `#overseerDrawer`: Sliding inspector for spec details, Kanban subtasks & live log terminal
+- `#overseerLearningsCard`, `#overseerLearningsContainer`, `#overseerLearningsCountBadge`, `#overseerTabLearningsBadge`: Proposed System Learnings card & pending count badges (SPEC-HK-012)
+- `#overseerDetailDrawer`, `#overseerFeedbackExtractLearning`: Spec review dossier modal & feedback learning-extraction toggle
 - `#tab-visualizer`, `#view-visualizer`: Homelab 3D Spatial Visualizer interactive WebGL canvas view
 - `#homelabVisualizerCanvas`: Mount point for Three.js WebGL scene
 - `#visInspectorDrawer`: Sliding frosted-glass telemetry & service inspection drawer
