@@ -53,11 +53,15 @@ class _TempHermesEnv(unittest.TestCase):
             "HERMES_SKILLS_DIR": str(self.tmp / "skills"),
             "HERMES_HOME_DIR": str(self.tmp),
             "CR_LEARNINGS_DISABLE_LLM": "1",
+            "HERMES_BOARD": os.environ.get("HERMES_BOARD", ""),
         }
         self._saved_env = {}
         for k, v in self._env_patches.items():
             self._saved_env[k] = os.environ.get(k)
-            os.environ[k] = v
+            if v:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
 
     def tearDown(self):
         for k, v in self._saved_env.items():
