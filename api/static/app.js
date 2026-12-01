@@ -3290,6 +3290,10 @@ function renderOverseerOverview(data) {
   const runner = data.runner_state || {};
   const attention = data.attention || {};
   const goals = data.goals || [];
+  const learnings = (data.learnings || []).filter(item => !item.status || item.status === 'pending');
+
+  // Proposed System Learnings (SPEC-HK-012)
+  renderOverseerLearnings(learnings);
 
   // Attention Banners
   const attEl = document.getElementById('overseerAttentionContainer');
@@ -3430,6 +3434,13 @@ async function openOverseerDetail(specId) {
   document.getElementById('overseerDetailCommits').innerHTML = '<div class="text-slate-500 italic py-2">Loading git log...</div>';
   document.getElementById('overseerDetailConcerns').innerHTML = '<div class="text-slate-500 italic py-2">Loading quality invariants...</div>';
   document.getElementById('overseerDetailScreenshots').innerHTML = '';
+
+  const fbInput = document.getElementById('overseerFeedbackInput');
+  if (fbInput) fbInput.value = '';
+  const fbExp = document.getElementById('overseerFeedbackExpedite');
+  if (fbExp) fbExp.checked = false;
+  const fbExtract = document.getElementById('overseerFeedbackExtractLearning');
+  if (fbExtract) fbExtract.checked = true;
 
   try {
     const res = await fetch(`/api/overseer/spec/${encodeURIComponent(specId)}`);
@@ -3649,6 +3660,7 @@ async function sendSpecBackToQueue() {
   if (!specId) return;
   const feedbackEl = document.getElementById('overseerFeedbackInput');
   const expediteEl = document.getElementById('overseerFeedbackExpedite');
+  const extractEl = document.getElementById('overseerFeedbackExtractLearning');
   const feedback = (feedbackEl ? feedbackEl.value : '').trim();
   if (!feedback) {
     showOverseerToast('Please enter feedback before sending back to queue', true);
@@ -3656,9 +3668,81 @@ async function sendSpecBackToQueue() {
   }
   await overseerAction('requeue_with_feedback', specId, {
     feedback,
-    expedite: expediteEl ? expediteEl.checked : false
+    expedite: expediteEl ? expediteEl.checked : false,
+    extract_learning: extractEl ? Boolean(extractEl.checked) : true
   });
   closeOverseerDetail();
+}
+
+// ----------------------------------------------------
+// SPEC-HK-012: Proposed System Learnings UI & Actions
+// ----------------------------------------------------
+function renderOverseerLearnings(learnings) {
+  const cardEl = document.getElementById('overseerLearningsCard');
+  const badgeEl = document.getElementById('overseerLearningsCountBadge');
+  const containerEl = document.getElementById('overseerLearningsContainer');
+  if (!cardEl || !containerEl) return;
+
+  const pendingList = Array.isArray(learnings)
+    ? learnings.filter(l => l && (!l.status || l.status === 'pending'))
+    : [];
+
+  if (badgeEl) {
+    badgeEl.textContent = String(pendingList.length);
+  }
+
+  if (pendingList.length === 0) {
+    cardEl.classList.add('hidden');
+    containerEl.innerHTML = '';
+    return;
+  }
+
+  cardEl.classList.remove('hidden');
+  containerEl.innerHTML = pendingList.map(item => {
+    const id = item.id || '';
+    const title = item.title || 'Candidate System Rule';
+    const source = item.source || 'feedback';
+    const specId = item.spec_id || 'N/A';
+    const targetSkill = item.target_skill || 'homelab/pantheon-swarm';
+    const rationale = item.rationale || '';
+    const proposedRule = item.proposed_rule || '';
+
+    return `
+      <div class="rounded-xl border border-slate-800 bg-dark-950 p-4 space-y-3" data-learning-id="${escapeHtml(id)}">
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+          <div class="space-y-1.5 min-w-0">
+            <div class="flex items-center flex-wrap gap-2">
+              <span class="text-sm font-bold text-white">${escapeHtml(title)}</span>
+              <span class="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-950/70 text-amber-300 border border-amber-500/30">${escapeHtml(source)} · ${escapeHtml(specId)}</span>
+              <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-brand-950/80 text-brand-300 border border-brand-500/30">${escapeHtml(targetSkill)}</span>
+            </div>
+            ${rationale ? `<p class="text-xs text-slate-300 leading-relaxed">${escapeHtml(rationale)}</p>` : ''}
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button onclick="overseerApplyLearning('${escapeHtml(id)}')" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-1.5 transition shadow-lg shadow-emerald-950/30">
+              <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
+              <span>Apply to Skill</span>
+            </button>
+            <button onclick="overseerDismissLearning('${escapeHtml(id)}')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold flex items-center space-x-1.5 transition">
+              <i data-lucide="x-circle" class="w-3.5 h-3.5"></i>
+              <span>Dismiss</span>
+            </button>
+          </div>
+        </div>
+        <div class="rounded-lg bg-slate-900/90 border border-slate-800/90 p-3 font-mono text-xs text-emerald-200 whitespace-pre-wrap overflow-x-auto">${escapeHtml(proposedRule)}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function overseerApplyLearning(learningId) {
+  if (!learningId) return;
+  return overseerAction('apply_learning', null, { learning_id: learningId });
+}
+
+async function overseerDismissLearning(learningId) {
+  if (!learningId) return;
+  return overseerAction('dismiss_learning', null, { learning_id: learningId });
 }
 
 function overseerPauseRunner() {
@@ -3684,6 +3768,9 @@ window.overseerDragOver = overseerDragOver;
 window.overseerDragLeave = overseerDragLeave;
 window.overseerDrop = overseerDrop;
 window.sendSpecBackToQueue = sendSpecBackToQueue;
+window.renderOverseerLearnings = renderOverseerLearnings;
+window.overseerApplyLearning = overseerApplyLearning;
+window.overseerDismissLearning = overseerDismissLearning;
 window.visSetCameraPreset = visSetCameraPreset;
 window.visResetCamera = visResetCamera;
 window.visToggleAutoRotate = visToggleAutoRotate;

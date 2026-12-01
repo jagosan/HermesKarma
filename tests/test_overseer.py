@@ -1083,5 +1083,41 @@ class TestSpecHk012OverseerLearningsBackend(unittest.TestCase):
         self.assertEqual(res_missing.status_code, 404)
 
 
+class TestSpecHk012OverseerLearningsUI(unittest.TestCase):
+    """SPEC-HK-012 Phase 3: Overseer UI 'Proposed System Learnings' card & feedback checkbox."""
+
+    def setUp(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        self.index_html = (repo_root / "api/static/index.html").read_text(encoding="utf-8")
+        self.app_js = (repo_root / "api/static/app.js").read_text(encoding="utf-8")
+
+    def test_index_html_has_proposed_learnings_card_and_badge(self):
+        self.assertIn('id="overseerLearningsCard"', self.index_html)
+        self.assertIn("Proposed System Learnings", self.index_html)
+        self.assertIn('id="overseerLearningsCountBadge"', self.index_html)
+        self.assertIn('id="overseerLearningsContainer"', self.index_html)
+
+    def test_index_html_has_checked_by_default_extract_learning_checkbox(self):
+        self.assertIn('id="overseerFeedbackExtractLearning"', self.index_html)
+        self.assertIn("Extract generalizable learning", self.index_html)
+        self.assertRegex(
+            self.index_html,
+            r'<input[^>]*id="overseerFeedbackExtractLearning"[^>]*checked',
+        )
+
+    def test_app_js_renders_learnings_and_wires_actions(self):
+        self.assertIn("renderOverseerLearnings", self.app_js)
+        self.assertIn("overseerApplyLearning", self.app_js)
+        self.assertIn("overseerDismissLearning", self.app_js)
+        self.assertIn("Apply to Skill", self.app_js)
+        self.assertIn("Dismiss", self.app_js)
+        self.assertIn("bg-emerald-600", self.app_js)
+        self.assertIn("bg-slate-800", self.app_js)
+        self.assertIn("target_skill", self.app_js)
+        self.assertIn("proposed_rule", self.app_js)
+        self.assertIn("rationale", self.app_js)
+        self.assertIn("extract_learning", self.app_js)
+
+
 if __name__ == "__main__":
     unittest.main()
